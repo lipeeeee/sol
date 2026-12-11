@@ -2,6 +2,7 @@ from __future__ import annotations
 from collections import defaultdict
 from enum import IntEnum
 from typing import Any, ClassVar, Generic, TypeVar, Callable
+from sol.metadata.champion_id import CHAMPION_ID
 import os, sys
 
 try:
@@ -53,5 +54,6 @@ def assert_model_integrity(sol):
 
 # **** random utils ****
 # (all_params, trainable_params)
+def champ_id(x:str|int) -> int: return CHAMPION_ID[x] if isinstance(x, str) else x # should this be somewhere else? utils?
 def count_params(model:nn.Module): return (sum(p.numel() for p in model.parameters()), sum(p.numel() for p in model.parameters() if p.requires_grad))
 def mk_defaultdict(): return defaultdict(dict) # hack: allows pickle to encode defaultdict lambdas

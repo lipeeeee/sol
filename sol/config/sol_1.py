@@ -3,6 +3,7 @@ from sol.utils import *
 from sol.utils import TeamEnum as TE
 from sol.metadata.champion_id import CHAMPION_ID
 from sol.dataset import SolDataset, split_games
+from sol.preference import color_consistency, preference_score
 from functools import partial
 from torch import Tensor, nn, optim
 
@@ -13,6 +14,9 @@ training_params = {
 }
 _device = training_params["device"]
 inputs = ["champion"]
+preference_weights = {
+  color_consistency: 1.0
+}
 
 class Sol_1(nn.Module):
   # y = b + strength_blue - strength_red
@@ -27,7 +31,10 @@ class Sol_1(nn.Module):
     positions = torch.arange(10, device=champ.device)
     roles = positions % self.strength_emb.embedding_dim
     strengths = self.strength_emb(champ)[:, positions, roles]
-    return {"win_logits": self.bias + strengths[:, :5].sum(dim=1) - strengths[:, 5:].sum(dim=1)}
+    return {
+      "win_logits": self.bias + strengths[:, :5].sum(dim=1) - strengths[:, 5:].sum(dim=1),
+      "preference_score": preference_score(champ, preference_weights)
+    }
 model = Sol_1().to(_device)
 if DEBUG >= 1: print(model, count_params(model))
 
