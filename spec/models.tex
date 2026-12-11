@@ -32,8 +32,8 @@ prefix, from the empty draft through the completed draft. Let $B$ denote the bat
 \textbf{Field} & \textbf{Value} & \textbf{Semantics} \\
 \midrule
 \field{model} & \field{nn.Module} & Each forward pass returns named output tensors. \\
-\field{inputs} & \field{list[str]} & Nonempty list of input names in positional argument order. \\
-\field{dtype} & \field{torch.dtype} & Floating-point dtype. Champion IDs use integers. \\
+\field{inputs} & \field{list[str]} & Names the three draft inputs below and any additional features in positional argument order. \\
+\field{dtype} & \field{torch.dtype} & Floating-point dtype. Champion and role IDs use integers. \\
 \field{preference_weights} & \field{dict[Callable, float]} & Maps draft-scoring rules from \field{sol.preference} to this version's weights. \\
 \field{training_params} & \field{dict} & Sets \field{"device"} and overrides trainer defaults. An optimizer factory takes \field{model.parameters()}. \\
 \field{calculate_loss} & callable & Computes loss from the outputs and batch. \\
@@ -51,9 +51,33 @@ predictions = sol.model(*(batch[key] for key in sol.inputs))
 loss = sol.calculate_loss(predictions, batch)
 \end{lstlisting}
 
-Shared preparation constructs the requested features. Training and inference use the same feature meanings,
-missing-slot encoding and configured execution device.
+Training and inference use the same preparation and configured execution device. Each of the following
+inputs is a separate integer tensor of shape $(B,2,5)$. Entry $[b,s,i]$ addresses example $b$, side $s$
+(Blue $=0$, Red $=1$) and that side's slot $i$ in selection order.
 
+\smallskip
+\noindent\begin{tabular}{@{}L{3.6cm} L{13.6cm}@{}}
+\toprule
+\textbf{Input} & \textbf{Value at $[b,s,i]$} \\
+\midrule
+\field{pick_order} & Champion ID in pick slot $i$, or $0$ for an unrevealed pick. \\
+\field{ban_order} & Champion ID in ban slot $i$, or $0$ for an unrevealed ban. \\
+\field{known_roles} & Supplied role of the champion in \field{pick_order} at the same index.
+$0$ means unknown. IDs $1$ through $5$ mean top, jungle, mid, bot and support in that order. \\
+\bottomrule
+\end{tabular}
+\smallskip
+
+\noindent An empty pick slot has role $0$. If a caller omits \field{known_roles}, preparation fills it with
+zeros. All ten picks can be visible while their roles are still unknown.
+
+A pick combines a champion embedding shared across roles and a role embedding shared across champions.
+Each model version chooses their widths and uses the concatenated features in its learned heads.
+\begin{lstlisting}
+pick_features = torch.cat((champ_emb(pick_order), role_emb(known_roles)), dim=-1)
+\end{lstlisting}
+
+\newpage
 \subsection*{{\color{callblue}Named Outputs}}
 Every \field{model.forward} and \field{inference.predict} call returns a \field{dict[str, Tensor]} with both keys
 below for partial and completed drafts. Each tensor preserves example order and the batch axis, including when $B=1$.
@@ -77,13 +101,6 @@ p_blue = outputs["win_logits"].sigmoid()
 preference = outputs["preference_score"]
 \end{lstlisting}
 
-\newpage
-\subsection*{Partial drafts}
-A partial draft exposes only the picks, bans and context known at that turn. To derive a prefix from a recorded
-match, combine \field{pick_order} and \field{ban_order} with the first-pick side and the applicable turn sequence.
-Keep unrevealed slots distinguishable from champion IDs and preserve role ambiguity until assignments are known.
-Examples in one batch may have different prefix lengths.
-
 \subsection*{Preference scoring}
 Each model version selects the calculations it uses from \field{sol.preference}. This example scores
 each team by color consistency alone.
@@ -93,16 +110,22 @@ preference_weights = {color_consistency: 1.0}
 \end{lstlisting}
 The scorer interface is \field{preference_score(picks, weights=sol.preference_weights)}. Each rule receives
 both teams' champion IDs in a tensor of shape $(B,2,5)$ and returns one tensor of shape $(B,2)$.
+For a rule that uses roles, arrange the scored lineup by its assigned roles.
 Column 0 scores Blue and column 1 scores Red. A higher value favors the corresponding side.
 Either value may depend on all ten picks. Only rules with nonzero weights contribute. Training targets,
 inference and search use the same mapping, independently of other loaded model versions.
 
-On a completed draft $D$, \field{"preference_score"} equals $F(D)=\sum_f w_f\big(f(D)_{\mathrm{Blue}}-f(D)_{\mathrm{Red}}\big)$.
-On a prefix $s$, it estimates $\mathbb{E}_{D\sim\pi(\cdot\mid s)}[F(D)]$, where the version documents
-how both teams' remaining legal choices are generated or weighted by $\pi$. For example, rollouts that
-sample historical replies estimate preference under those replies. A checkpoint's preference target is
-identified by the component definitions, their weights, any champion metadata they use and the continuation
-policy used for training.
+For a finished lineup $D$ with its played roles, the rule score is
+\[
+F(D)=\sum_f w_f\big(f(D)_{\mathrm{Blue}}-f(D)_{\mathrm{Red}}\big).
+\]
+Whenever the visible draft $s$ determines the active rules' score, \field{"preference_score"}
+returns that exact value. For \field{color_consistency}, all ten picks
+suffice even when their roles are unknown. Otherwise the output estimates
+$\mathbb{E}_{D\sim\pi(\cdot\mid s)}[F(D)]$. Each version documents how $\pi$ weights both teams' remaining
+legal choices and unresolved role assignments. Sampling historical continuations, for example, estimates
+preference under those continuations. The rule definitions, their weights, champion metadata and
+continuation policy identify a checkpoint's preference target.
 
 \subsection*{{\color{reducered}Loss}}
 \field{calculate_loss(predictions, batch)} receives all heads and returns a floating tensor of shape $()$,
@@ -110,9 +133,9 @@ differentiable during training. It returns a mean over the batch's examples. The
 $\sum_j B_j L_j/\sum_j B_j$ across batches. The version defines its objectives and loss weights.
 Loss weights control optimization, while \field{preference_weights} define the score being predicted.
 
-For outcome supervision, \field{batch["result"]} is a floating tensor of shape $(B,)$ containing
-the recorded match result (Blue win $=1$, Red win $=0$). Assign games to splits before deriving
-prefixes so all examples from a game stay together.
+Split recorded games before deriving prefixes. All prefixes of a recorded game share two labels. The batch field
+\field{result} holds the outcome (Blue win $=1$, Red win $=0$), and \field{final_preference} holds
+$F(D)$ for the finished lineup. Both targets are floating tensors of shape $(B,)$ in the batch.
 Benchmarks define their own metrics on the selected heads.
 
 \end{document}
